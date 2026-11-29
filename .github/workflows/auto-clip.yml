@@ -1,14 +1,4 @@
 # ClipForge server auto-clip — FREE tier only.
-#
-# Triggered by the Cloudflare Worker (repository_dispatch, type
-# "auto-clip") when a user pastes a YouTube link into ClipForge and
-# taps "Auto clip from link". The workflow downloads the video,
-# finds the loudest moments and cuts vertical 1080x1920 MP4 clips,
-# then publishes them on a GitHub Release tagged job-<job_id>, so
-# the Worker (and the page) can fetch stable download links.
-#
-# A manual run (workflow_dispatch) is also supported for testing.
-
 name: ClipForge Auto Clip
 
 on:
@@ -64,15 +54,19 @@ jobs:
             *) echo "Bad URL: $CLIP_URL" >&2; exit 1 ;;
           esac
 
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-ytdlp-v1
+
       - name: Install ffmpeg + yt-dlp
         run: |
           command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
-          if ! command -v yt-dlp >/dev/null; then
-            mkdir -p "$HOME/.local/bin"
-            curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o "$HOME/.local/bin/yt-dlp"
-            chmod +x "$HOME/.local/bin/yt-dlp"
-          fi
+          pip install --user --quiet -U "yt-dlp[default]"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          node --version || true
           ffmpeg -version | head -1
           yt-dlp --version
 

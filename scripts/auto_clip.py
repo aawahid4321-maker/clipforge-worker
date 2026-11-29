@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """ClipForge server auto-clip driver (runs inside GitHub Actions).
 
-Downloads a YouTube video (VOD or live stream), finds the loudest
-moments from the audio, and cuts vertical 1080x1920 MP4 clips.
-
-Only the standard library + yt-dlp + ffmpeg are used. No API keys,
-no paid services. On failure it writes clips/error.txt with a plain
-message and exits non-zero, so the workflow can report the error
-back through the release instead of failing silently.
+Downloads a YouTube video (VOD or live stream), finds the best
+moments (via Most Replayed heatmap, captions, or audio loudness),
+and cuts vertical 1080x1920 MP4 clips in parallel.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -15,20 +11,25 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
 
-# YouTube blocks plain yt-dlp requests from datacenter IPs
-# ("Sign in to confirm you're not a bot"). Keep the highest-signal
-# player clients so fallback fails fast instead of stalling for 50s.
 YT_CLIENT_COMBOS = [
     ["youtube:player_client=web_safari"],
+    ["youtube:player_client=web_creator"],
+    ["youtube:player_client=tv_embedded"],
     ["youtube:player_client=mweb"],
     ["youtube:player_client=tv"],
     ["youtube:player_client=android_vr"],
+    ["youtube:player_client=visionos"],
+    ["youtube:player_client=android"],
     ["youtube:player_client=ios"],
+    ["youtube:player_client=web", "youtube:player_skip=webpage,configs"],
+    ["youtube:player_client=web_safari", "youtube:player_skip=webpage,configs"],
     ["youtube:player_client=web"],
+    ["youtube:player_client=android,ios,tv_embedded,web"],
 ]
 _WORKING_COMBO = None
 BASE_YTDLP_ARGS = [
@@ -38,6 +39,8 @@ BASE_YTDLP_ARGS = [
     "--retries", "1",
     "--fragment-retries", "2",
 ]
+if shutil.which("node"):
+    BASE_YTDLP_ARGS += ["--js-runtimes", "node"]
 
 
 def _extractor_args(combo):
@@ -52,52 +55,48 @@ def _combo_label(combo):
 
 
 def _combos_to_try():
-    # Try the cached working combo first, then every combo in order.
     if _WORKING_COMBO is not None:
         return [_WORKING_COMBO] + [c for c in YT_CLIENT_COMBOS if c != _WORKING_COMBO]
     return list(YT_CLIENT_COMBOS)
 
 
 def ytdlp_check_output(args, cookies):
-    """Run yt-dlp (output-capturing call) trying each player-client
-    combo until one succeeds. Returns stdout text. Raises
-    CalledProcessError if every combo fails. Caches the working
-    combo for later calls."""
     global _WORKING_COMBO
     last_err = None
+    last_stderr = ""
     for combo in _combos_to_try():
         cmd = ["yt-dlp"] + BASE_YTDLP_ARGS + _extractor_args(combo) + cookies + args
         log("$ " + " ".join(cmd))
-        try:
-            out = subprocess.check_output(cmd, text=True)
-        except subprocess.CalledProcessError as e:
-            last_err = e
-            log("player client failed: " + _combo_label(combo))
-            continue
-        _WORKING_COMBO = combo
-        log("player client OK: " + _combo_label(combo))
-        return out
-    raise last_err
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if res.returncode == 0:
+            _WORKING_COMBO = combo
+            log("player client OK: " + _combo_label(combo))
+            return res.stdout
+        last_err = subprocess.CalledProcessError(res.returncode, cmd, res.stdout, res.stderr)
+        last_stderr = (res.stderr or "").strip().splitlines()[-1] if (res.stderr or "").strip() else ""
+        log("player client failed: " + _combo_label(combo) + (" — " + last_stderr if last_stderr else ""))
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("yt-dlp failed")
 
 
 def ytdlp_run(args, cookies):
-    """Same as ytdlp_check_output but for download calls that need no
-    captured output. Raises CalledProcessError if every combo fails."""
     global _WORKING_COMBO
     last_err = None
     for combo in _combos_to_try():
         cmd = ["yt-dlp"] + BASE_YTDLP_ARGS + _extractor_args(combo) + cookies + args
         log("$ " + " ".join(cmd))
-        try:
-            subprocess.run(cmd, check=True)
-        except subprocess.CalledProcessError as e:
-            last_err = e
-            log("player client failed: " + _combo_label(combo))
-            continue
-        _WORKING_COMBO = combo
-        log("player client OK: " + _combo_label(combo))
-        return
-    raise last_err
+        res = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
+        if res.returncode == 0:
+            _WORKING_COMBO = combo
+            log("player client OK: " + _combo_label(combo))
+            return
+        last_err = subprocess.CalledProcessError(res.returncode, cmd, None, res.stderr)
+        last_line = (res.stderr or "").strip().splitlines()[-1] if (res.stderr or "").strip() else ""
+        log("player client failed: " + _combo_label(combo) + (" — " + last_line if last_line else ""))
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("yt-dlp failed")
 
 
 def cookies_args(path):
@@ -120,7 +119,6 @@ def run(cmd):
 
 
 def fail(outdir, msg):
-    """Write a plain-language error file and exit non-zero."""
     log("ERROR: " + msg)
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, "error.txt"), "w", encoding="utf-8") as f:
@@ -129,7 +127,6 @@ def fail(outdir, msg):
 
 
 def per_second_energy(audio_path):
-    """Stream the audio as 8 kHz mono floats and return per-second RMS."""
     cmd = ["ffmpeg", "-v", "error", "-i", audio_path, "-vn",
            "-af", "aresample=8000,pan=mono|c0=0.5*c0+0.5*c1",
            "-f", "f32le", "-"]
@@ -170,13 +167,39 @@ def smooth3(x):
     return out
 
 
+def pick_non_overlapping(cands, clip_len, count, dur):
+    if dur <= 0:
+        return []
+    if dur <= clip_len:
+        return [(0, dur, 0.8)]
+    chosen = []
+    for score, center in sorted(cands, reverse=True):
+        if len(chosen) >= count:
+            break
+        s = max(0, min(dur - clip_len, int(center - clip_len // 2)))
+        e = s + clip_len
+        if any(not (e <= c[0] or s >= c[1]) for c in chosen):
+            continue
+        chosen.append((s, e, round(max(0.1, min(1.0, score)), 3)))
+    if len(chosen) < count:
+        for k in range(count * 4):
+            if len(chosen) >= count:
+                break
+            centre = int((k + 0.5) * dur / (count * 4))
+            s = max(0, min(dur - clip_len, centre - clip_len // 2))
+            e = s + clip_len
+            if not any(not (e <= c[0] or s >= c[1]) for c in chosen):
+                chosen.append((s, e, 0.5))
+    chosen.sort()
+    return chosen[:count]
+
+
 def pick_windows(energy, clip_len, count):
-    """Pick the loudest non-overlapping windows."""
     dur = len(energy)
     if dur <= 0:
         return []
     if dur <= clip_len:
-        return [(0, dur)]
+        return [(0, dur, 0.8)]
     e = smooth3(energy)
     gmax = max(e) or 1.0
     pref = [0.0]
@@ -187,11 +210,6 @@ def pick_windows(energy, clip_len, count):
         a = max(0, t - half)
         b = min(dur, t + half + 1)
         return (pref[b] - pref[a]) / (b - a)
-
-    def window_for(t):
-        s = t - clip_len // 2
-        s = max(0, min(dur - clip_len, s))
-        return (s, s + clip_len)
 
     chosen = []
 
@@ -208,7 +226,8 @@ def pick_windows(energy, clip_len, count):
         for _, t in cands:
             if len(chosen) >= count:
                 break
-            w = window_for(t)
+            s = max(0, min(dur - clip_len, t - clip_len // 2))
+            w = (s, s + clip_len, round(min(1.0, e[t] / gmax), 3))
             if not overlaps(w):
                 chosen.append(w)
         if len(chosen) >= count:
@@ -219,15 +238,73 @@ def pick_windows(energy, clip_len, count):
                 break
             centre = int((k + 0.5) * dur / (count * 4))
             s = max(0, min(dur - clip_len, centre - clip_len // 2))
-            w = (s, s + clip_len)
+            w = (s, s + clip_len, 0.5)
             if not overlaps(w):
                 chosen.append(w)
     chosen.sort()
     return chosen[:count]
 
 
+def pick_from_heatmap(info, clip_len, count):
+    hm = info.get("heatmap") or []
+    if len(hm) < 3:
+        return None
+    dur = int(info.get("duration") or 0)
+    if dur <= 0:
+        dur = int(max((h.get("end_time") or 0) for h in hm))
+    cands = []
+    for h in hm:
+        s = float(h.get("start_time") or 0)
+        e = float(h.get("end_time") or s + 10)
+        val = float(h.get("value") or 0.5)
+        cands.append((val, (s + e) / 2.0))
+    return pick_non_overlapping(cands, clip_len, count, dur), dur
+
+
+def pick_from_subtitles(url, ck, clip_len, count, dur):
+    """Fast ~1s transcript scan for 6h-12h VODs without heatmap."""
+    try:
+        ytdlp_run([
+            "--skip-download", "--write-auto-subs", "--write-subs",
+            "--sub-langs", "en.*,hi.*,ur.*,all", "--sub-format", "json3",
+            "-o", "subs", url
+        ], ck)
+    except Exception:
+        return None
+    sub_file = next((f for f in os.listdir(".") if f.startswith("subs.") and f.endswith(".json3")), None)
+    if not sub_file:
+        return None
+    try:
+        with open(sub_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    events = [ev for ev in (data.get("events") or []) if ev.get("segs") and isinstance(ev.get("tStartMs"), (int, float))]
+    if not events:
+        return None
+    bucket_sec = max(15, min(30, clip_len // 2))
+    buckets = {}
+    hype_re = re.compile(r"(!|\?|bro|what|crazy|insane|omg|no way|wtf|let's go|clutch|lol|haha|bhai|yaar|kya)", re.I)
+    for ev in events:
+        txt = "".join((s.get("utf8") or "") for s in ev["segs"]).strip()
+        if not txt:
+            continue
+        b = int(ev["tStartMs"] / 1000.0 / bucket_sec)
+        w, h = buckets.get(b, (0, 0))
+        w += len(txt.split())
+        if hype_re.search(txt):
+            h += 1
+        buckets[b] = (w, h)
+    if not buckets:
+        return None
+    max_pts = max(w + h * 8 for w, h in buckets.values()) or 1
+    cands = [((w + h * 8) / max_pts, b * bucket_sec + bucket_sec / 2.0) for b, (w, h) in buckets.items()]
+    if dur <= 0:
+        dur = int(max(b * bucket_sec + bucket_sec for b in buckets.keys()))
+    return pick_non_overlapping(cands, clip_len, count, dur)
+
+
 def extract_stream_urls(info):
-    """Return (vurl, aurl) from yt-dlp -j metadata if available."""
     req = info.get("requested_formats") or []
     if len(req) >= 2 and req[0].get("url") and req[1].get("url"):
         return req[0]["url"], req[1]["url"]
@@ -239,7 +316,6 @@ def extract_stream_urls(info):
 
 
 def cut_from_urls(vurl, aurl, start, length, out):
-    """Cut one vertical clip from direct stream URLs (VOD path)."""
     pre = max(0, start - 3)
     outseek = start - pre
     cmd = ["ffmpeg", "-y", "-v", "error",
@@ -258,7 +334,6 @@ def cut_from_urls(vurl, aurl, start, length, out):
 
 
 def cut_from_file(path, start, length, out):
-    """Cut one vertical clip from a local file (live-stream path)."""
     cmd = ["ffmpeg", "-y", "-v", "error",
            "-ss", str(start), "-i", path,
            "-t", str(length),
@@ -270,8 +345,7 @@ def cut_from_file(path, start, length, out):
     run(cmd)
 
 
-def capture_live_edge(url, ck, seconds=120):
-    """Fallback for live streams without DVR: grab a short live-edge capture."""
+def capture_live_edge(url, ck, seconds=90):
     urls = ytdlp_check_output(
         ["-g", "-f", "b[height<=720]/bv*[height<=720]+ba/b", url], ck
     ).strip().splitlines()
@@ -282,6 +356,15 @@ def capture_live_edge(url, ck, seconds=120):
         cmd += ["-rw_timeout", "15000000", "-t", str(seconds), "-i", aurl]
     cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", "live.mp4"]
     run(cmd)
+
+
+def format_ytdlp_err(exc, fallback):
+    stderr = (getattr(exc, "stderr", "") or "").strip()
+    if stderr:
+        lines = [l.strip() for l in stderr.splitlines() if l.strip()]
+        if lines:
+            return fallback + " (" + lines[-1][:180] + ")"
+    return fallback
 
 
 def main():
@@ -309,108 +392,119 @@ def main():
             ["-j", "--skip-download",
              "-f", "bv*[height<=1080]+ba/b[height<=1080]/b",
              args.url], ck))
-    except subprocess.CalledProcessError:
-        fail(outdir, "Could not read this YouTube link (yt-dlp failed — the video "
-                     "may be private, removed, or YouTube is blocking downloads "
-                     "right now). Try again later, or use the video file instead.")
+    except subprocess.CalledProcessError as e:
+        fail(outdir, format_ytdlp_err(
+            e,
+            "Could not read this YouTube link (YouTube may be blocking datacenter IPs right now — set YT_COOKIES or try again)"
+        ))
+
     title = info.get("title", "") or ""
     is_live = bool(info.get("is_live"))
+    dur = int(info.get("duration") or 0)
     live_note = ""
-    local_video = None
-    audio_path = None
+    windows = None
 
     if is_live:
-        # Cap live-stream downloads to 10 minutes (instead of 2 hours)
-        # with concurrent fragments so live links finish quickly.
-        log("Live stream detected — capturing up to 10 minutes for fast clipping")
+        log("Live stream detected — capturing up to 3 minutes for fast clipping")
         try:
             ytdlp_run(["--live-from-start",
-                       "--download-sections", "*00:00:00-00:10:00",
+                       "--download-sections", "*00:00:00-00:03:00",
                        "--concurrent-fragments", "8",
                        "-f", "bv*[height<=720]+ba/b[height<=720]/b",
                        "--merge-output-format", "mp4",
                        "-o", "live.mp4", args.url], ck)
-            live_note = "Live stream: first 10 minutes from stream start were used."
+            live_note = "Live stream: first 3 minutes from stream start were used."
         except subprocess.CalledProcessError:
-            log("DVR live-from-start failed — falling back to 2-minute live-edge capture")
+            log("DVR live-from-start failed — falling back to 90s live-edge capture")
             if os.path.exists("live.mp4"):
                 os.remove("live.mp4")
             try:
-                capture_live_edge(args.url, ck, seconds=120)
-                live_note = "Live stream: 2-minute live capture was used."
-            except Exception:
-                fail(outdir, "Could not download the live stream (YouTube may be "
-                             "blocking downloads right now). Try again later, or "
-                             "use the video file instead.")
-        local_video = "live.mp4"
-        audio_path = "live.mp4"
-    else:
-        log("Downloading audio only for analysis")
+                capture_live_edge(args.url, ck, seconds=90)
+                live_note = "Live stream: 90-second live capture was used."
+            except Exception as e:
+                fail(outdir, format_ytdlp_err(e, "Could not download the live stream right now."))
         try:
-            ytdlp_run(["-f", "ba[abr<=48]/ba",
-                       "--concurrent-fragments", "4",
-                       "-o", "audio.%(ext)s", args.url], ck)
-        except subprocess.CalledProcessError:
-            fail(outdir, "Could not download this video's audio (yt-dlp failed — "
-                         "YouTube may be blocking downloads right now). Try "
-                         "again later, or use the video file instead.")
-        audio_path = next((f for f in os.listdir(".")
-                           if f.startswith("audio.")), None)
-        if not audio_path:
-            fail(outdir, "Audio download produced no file.")
-
-    try:
-        energy = per_second_energy(audio_path)
-    except RuntimeError:
-        fail(outdir, "No audio found in this video.")
-    if not energy:
-        fail(outdir, "No audio found in this video.")
-    dur = len(energy)
-    log("Audio analysed: %d seconds" % dur)
-
-    windows = pick_windows(energy, clip_len, count)
-    if not windows:
-        fail(outdir, "No moments found in this video.")
-    log("Windows: %s" % (windows,))
-
-    gmax = max(energy) or 1.0
-    moments = []
-    clips_meta = []
-    if is_live:
+            energy = per_second_energy("live.mp4")
+        except RuntimeError:
+            fail(outdir, "No audio found in this live stream.")
+        if not energy:
+            fail(outdir, "No audio found in this live stream.")
+        dur = len(energy)
+        windows = pick_windows(energy, clip_len, count)
+        if not windows:
+            fail(outdir, "No moments found in this live stream.")
         with ThreadPoolExecutor(max_workers=min(3, len(windows))) as pool:
             futs = [
-                pool.submit(cut_from_file, local_video, s, clip_len,
+                pool.submit(cut_from_file, "live.mp4", s, clip_len,
                             os.path.join(outdir, "clip-%d.mp4" % i))
-                for i, (s, e) in enumerate(windows, 1)
+                for i, (s, e, _) in enumerate(windows, 1)
             ]
             for f in futs:
                 f.result()
     else:
+        hm_res = pick_from_heatmap(info, clip_len, count)
+        if hm_res and hm_res[0]:
+            windows, dur = hm_res
+            log("Using YouTube Most Replayed heatmap (%d moments, 0s audio download)" % len(windows))
+
+        if not windows and dur > 1200:
+            log("Long video (%ds) — scanning captions first" % dur)
+            windows = pick_from_subtitles(args.url, ck, clip_len, count, dur)
+            if windows:
+                log("Using caption excitement peaks (%d moments)" % len(windows))
+
+        if not windows:
+            dl_args = ["-f", "ba[abr<=48]/ba", "--concurrent-fragments", "4", "-o", "audio.%(ext)s"]
+            if dur > 1200:
+                log("Long video without heatmap/captions — capping audio scan to first 15 minutes")
+                dl_args += ["--download-sections", "*00:00:00-00:15:00"]
+            else:
+                log("Downloading audio only for analysis")
+            dl_args.append(args.url)
+            try:
+                ytdlp_run(dl_args, ck)
+            except subprocess.CalledProcessError as e:
+                fail(outdir, format_ytdlp_err(e, "Could not download this video's audio."))
+            audio_path = next((f for f in os.listdir(".") if f.startswith("audio.")), None)
+            if not audio_path:
+                fail(outdir, "Audio download produced no file.")
+            try:
+                energy = per_second_energy(audio_path)
+            except RuntimeError:
+                fail(outdir, "No audio found in this video.")
+            if not energy:
+                fail(outdir, "No audio found in this video.")
+            dur = len(energy)
+            windows = pick_windows(energy, clip_len, count)
+
+        if not windows:
+            fail(outdir, "No moments found in this video.")
+        log("Windows: %s" % (windows,))
+
         vurl, aurl = extract_stream_urls(info)
         if not vurl:
             try:
                 urls = ytdlp_check_output(
                     ["-g", "-f", "bv*[height<=1080]+ba/b[height<=1080]",
                      args.url], ck).strip().splitlines()
-            except subprocess.CalledProcessError:
-                fail(outdir, "Could not get the video stream links (yt-dlp failed — "
-                             "YouTube may be blocking downloads right now). Try "
-                             "again later, or use the video file instead.")
+            except subprocess.CalledProcessError as e:
+                fail(outdir, format_ytdlp_err(e, "Could not get the video stream links."))
             vurl = urls[0]
             aurl = urls[1] if len(urls) > 1 else urls[0]
+
         with ThreadPoolExecutor(max_workers=min(3, len(windows))) as pool:
             futs = [
                 pool.submit(cut_from_urls, vurl, aurl, s, clip_len,
                             os.path.join(outdir, "clip-%d.mp4" % i))
-                for i, (s, e) in enumerate(windows, 1)
+                for i, (s, e, _) in enumerate(windows, 1)
             ]
             for f in futs:
                 f.result()
 
-    for i, (s, e) in enumerate(windows, 1):
-        mid = min(dur - 1, s + clip_len // 2)
-        moments.append({"start": s, "end": e,
-                        "energy": round(energy[mid] / gmax, 3)})
+    moments = []
+    clips_meta = []
+    for i, (s, e, score) in enumerate(windows, 1):
+        moments.append({"start": s, "end": e, "energy": score})
         clips_meta.append({"file": "clip-%d.mp4" % i, "start": s, "end": e})
 
     job = {"job_id": args.job_id, "status": "done", "url": args.url,
