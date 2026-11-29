@@ -75,7 +75,7 @@ jobs:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: |
           if [ -n "$YT_COOKIES" ]; then
-            printf '%s' "$YT_COOKIES" > cookies.txt
+            printf '%s\n' "$YT_COOKIES" | tr -d '\r' > cookies.txt
             echo "cookies.txt written from secret"
           else
             echo "No YT_COOKIES secret — running without cookies."

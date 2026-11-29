@@ -54,27 +54,28 @@ def _combo_label(combo):
     return " + ".join(combo)
 
 
-def _combos_to_try():
+def _combos_to_try(has_cookies=False):
+    combos = ([[]] + list(YT_CLIENT_COMBOS)) if has_cookies else list(YT_CLIENT_COMBOS)
     if _WORKING_COMBO is not None:
-        return [_WORKING_COMBO] + [c for c in YT_CLIENT_COMBOS if c != _WORKING_COMBO]
-    return list(YT_CLIENT_COMBOS)
+        return [_WORKING_COMBO] + [c for c in combos if c != _WORKING_COMBO]
+    return combos
 
 
 def ytdlp_check_output(args, cookies):
     global _WORKING_COMBO
     last_err = None
     last_stderr = ""
-    for combo in _combos_to_try():
+    for combo in _combos_to_try(bool(cookies)):
         cmd = ["yt-dlp"] + BASE_YTDLP_ARGS + _extractor_args(combo) + cookies + args
         log("$ " + " ".join(cmd))
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if res.returncode == 0:
             _WORKING_COMBO = combo
-            log("player client OK: " + _combo_label(combo))
+            log("player client OK: " + (_combo_label(combo) or "default"))
             return res.stdout
         last_err = subprocess.CalledProcessError(res.returncode, cmd, res.stdout, res.stderr)
         last_stderr = (res.stderr or "").strip().splitlines()[-1] if (res.stderr or "").strip() else ""
-        log("player client failed: " + _combo_label(combo) + (" — " + last_stderr if last_stderr else ""))
+        log("player client failed: " + (_combo_label(combo) or "default") + (" — " + last_stderr if last_stderr else ""))
     if last_err is not None:
         raise last_err
     raise RuntimeError("yt-dlp failed")
@@ -83,17 +84,17 @@ def ytdlp_check_output(args, cookies):
 def ytdlp_run(args, cookies):
     global _WORKING_COMBO
     last_err = None
-    for combo in _combos_to_try():
+    for combo in _combos_to_try(bool(cookies)):
         cmd = ["yt-dlp"] + BASE_YTDLP_ARGS + _extractor_args(combo) + cookies + args
         log("$ " + " ".join(cmd))
         res = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
         if res.returncode == 0:
             _WORKING_COMBO = combo
-            log("player client OK: " + _combo_label(combo))
+            log("player client OK: " + (_combo_label(combo) or "default"))
             return
         last_err = subprocess.CalledProcessError(res.returncode, cmd, None, res.stderr)
         last_line = (res.stderr or "").strip().splitlines()[-1] if (res.stderr or "").strip() else ""
-        log("player client failed: " + _combo_label(combo) + (" — " + last_line if last_line else ""))
+        log("player client failed: " + (_combo_label(combo) or "default") + (" — " + last_line if last_line else ""))
     if last_err is not None:
         raise last_err
     raise RuntimeError("yt-dlp failed")
