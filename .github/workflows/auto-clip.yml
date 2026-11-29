@@ -8,15 +8,6 @@
 # the Worker (and the page) can fetch stable download links.
 #
 # A manual run (workflow_dispatch) is also supported for testing.
-#
-# Free-tier notes:
-# - GitHub Actions free: 2,000 minutes/month on the free plan.
-# - A VOD job usually takes 2-8 minutes (audio download + analysis
-#   + section cuts). A live-stream job downloads up to 2 hours of
-#   video first, so it takes longer — watch the minutes budget.
-# - YouTube sometimes blocks datacenter IPs ("Sign in to confirm
-#   you're not a bot"). When yt-dlp fails, the job writes error.txt
-#   and the Worker reports that error back to the page.
 
 name: ClipForge Auto Clip
 
@@ -52,7 +43,7 @@ run-name: auto-clip ${{ github.event.client_payload.job_id || github.event.input
 jobs:
   clip:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 15
     env:
       JOB_ID: ${{ github.event.client_payload.job_id || github.event.inputs.job_id }}
       CLIP_URL: ${{ github.event.client_payload.url || github.event.inputs.url }}
@@ -75,8 +66,12 @@ jobs:
 
       - name: Install ffmpeg + yt-dlp
         run: |
-          which ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
-          which yt-dlp || pipx install yt-dlp
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          if ! command -v yt-dlp >/dev/null; then
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o "$HOME/.local/bin/yt-dlp"
+            chmod +x "$HOME/.local/bin/yt-dlp"
+          fi
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           ffmpeg -version | head -1
           yt-dlp --version

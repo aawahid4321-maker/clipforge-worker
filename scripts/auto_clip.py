@@ -10,6 +10,7 @@ message and exits non-zero, so the workflow can report the error
 back through the release instead of failing silently.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -19,34 +20,24 @@ import subprocess
 import sys
 
 # YouTube blocks plain yt-dlp requests from datacenter IPs
-# ("Sign in to confirm you're not a bot"). Which player client gets
-# through changes over time, so every yt-dlp call tries these combos
-# in order and uses the first that works. The working combo is cached
-# after the first success so later calls don't re-probe.
-# History: android+web failed 26 Nov, then android,ios,tv_embedded,web
-# failed 10 straight runs (26-27 Nov) on two different videos, while
-# the same Rick Astley link returned a stream URL from a
-# non-datacenter IP — so the block is IP-based and client rotation
-# is the code-only lever left. web_safari / web_creator / mweb / tv /
-# android_vr / visionos were never tried before; player_skip
-# =webpage,configs is a variant that skips the (blocked) webpage fetch.
+# ("Sign in to confirm you're not a bot"). Keep the highest-signal
+# player clients so fallback fails fast instead of stalling for 50s.
 YT_CLIENT_COMBOS = [
     ["youtube:player_client=web_safari"],
-    ["youtube:player_client=web_creator"],
     ["youtube:player_client=mweb"],
     ["youtube:player_client=tv"],
     ["youtube:player_client=android_vr"],
-    ["youtube:player_client=visionos"],
-    ["youtube:player_client=android"],
     ["youtube:player_client=ios"],
-    ["youtube:player_client=tv_embedded"],
     ["youtube:player_client=web"],
-    ["youtube:player_client=android,ios,tv_embedded,web"],
-    ["youtube:player_client=web", "youtube:player_skip=webpage,configs"],
-    ["youtube:player_client=web_safari", "youtube:player_skip=webpage,configs"],
-    ["youtube:player_client=web_safari,web_creator,mweb,tv,android_vr,visionos,android,ios,tv_embedded,web"],
 ]
 _WORKING_COMBO = None
+BASE_YTDLP_ARGS = [
+    "--no-playlist",
+    "--no-warnings",
+    "--socket-timeout", "10",
+    "--retries", "1",
+    "--fragment-retries", "2",
+]
 
 
 def _extractor_args(combo):
@@ -75,7 +66,7 @@ def ytdlp_check_output(args, cookies):
     global _WORKING_COMBO
     last_err = None
     for combo in _combos_to_try():
-        cmd = ["yt-dlp"] + _extractor_args(combo) + cookies + args
+        cmd = ["yt-dlp"] + BASE_YTDLP_ARGS + _extractor_args(combo) + cookies + args
         log("$ " + " ".join(cmd))
         try:
             out = subprocess.check_output(cmd, text=True)
@@ -95,7 +86,7 @@ def ytdlp_run(args, cookies):
     global _WORKING_COMBO
     last_err = None
     for combo in _combos_to_try():
-        cmd = ["yt-dlp"] + _extractor_args(combo) + cookies + args
+        cmd = ["yt-dlp"] + BASE_YTDLP_ARGS + _extractor_args(combo) + cookies + args
         log("$ " + " ".join(cmd))
         try:
             subprocess.run(cmd, check=True)
@@ -108,17 +99,13 @@ def ytdlp_run(args, cookies):
         return
     raise last_err
 
-# Cookies (optional): a Netscape cookies.txt for youtube.com, exported
-# from a signed-in browser, makes YouTube treat the request as that
-# user instead of anonymous datacenter traffic — the one thing the
-# player-client bypass could not do. The file comes from the YT_COOKIES
-# repo secret (never committed, never logged); without it the calls run
-# exactly as before.
+
 def cookies_args(path):
     if path and os.path.isfile(path):
         log("Using YouTube cookies file: " + path)
         return ["--cookies", path]
     return []
+
 
 YOUTUBE_RE = re.compile(r"^https?://(www\.|m\.)?(youtube\.com|youtu\.be)/")
 
@@ -141,30 +128,14 @@ def fail(outdir, msg):
     sys.exit(1)
 
 
-def probe_duration(path):
-    try:
-        out = subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", path],
-            text=True)
-        return int(float(out.strip()))
-    except Exception:
-        return 0
-
-
 def per_second_energy(audio_path):
-    """Stream the audio as 8 kHz mono floats and return per-second RMS.
-
-    Streaming keeps memory flat (~32 KB/s) no matter how long the video
-    is, which is the whole point: a 2-hour VOD must not be decoded into
-    RAM at full rate.
-    """
+    """Stream the audio as 8 kHz mono floats and return per-second RMS."""
     cmd = ["ffmpeg", "-v", "error", "-i", audio_path, "-vn",
            "-af", "aresample=8000,pan=mono|c0=0.5*c0+0.5*c1",
            "-f", "f32le", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    sq = []   # sum of squares per second
-    n = []    # samples per second
+    sq = []
+    n = []
     idx = 0
     buf = b""
     while True:
@@ -200,14 +171,7 @@ def smooth3(x):
 
 
 def pick_windows(energy, clip_len, count):
-    """Pick the loudest non-overlapping windows.
-
-    Same idea as the ClipForge page scan: each second is compared with
-    its own neighbourhood (rolling +/-90 s local baseline), not with
-    the whole video's average, so loud moments are found even in a
-    uniformly loud long stream. Thresholds relax if too few are found;
-    if still short, fill with evenly spaced windows.
-    """
+    """Pick the loudest non-overlapping windows."""
     dur = len(energy)
     if dur <= 0:
         return []
@@ -250,9 +214,6 @@ def pick_windows(energy, clip_len, count):
         if len(chosen) >= count:
             break
     if len(chosen) < count:
-        # Fill with evenly spaced windows, trying several candidate
-        # centres across the whole video so the fill is not blocked by
-        # one overlapping position.
         for k in range(count * 4):
             if len(chosen) >= count:
                 break
@@ -265,13 +226,20 @@ def pick_windows(energy, clip_len, count):
     return chosen[:count]
 
 
-def cut_from_urls(vurl, aurl, start, length, out):
-    """Cut one vertical clip from direct stream URLs (VOD path).
+def extract_stream_urls(info):
+    """Return (vurl, aurl) from yt-dlp -j metadata if available."""
+    req = info.get("requested_formats") or []
+    if len(req) >= 2 and req[0].get("url") and req[1].get("url"):
+        return req[0]["url"], req[1]["url"]
+    if len(req) == 1 and req[0].get("url"):
+        return req[0]["url"], req[0]["url"]
+    if info.get("url"):
+        return info["url"], info["url"]
+    return None, None
 
-    ffmpeg seeks to 3 s before the cut on the stream (keyframe seek,
-    so only the needed bytes are fetched), then seeks the remaining
-    seconds on the output side for an exact start.
-    """
+
+def cut_from_urls(vurl, aurl, start, length, out):
+    """Cut one vertical clip from direct stream URLs (VOD path)."""
     pre = max(0, start - 3)
     outseek = start - pre
     cmd = ["ffmpeg", "-y", "-v", "error",
@@ -282,7 +250,7 @@ def cut_from_urls(vurl, aurl, start, length, out):
         cmd += ["-ss", str(outseek)]
     cmd += ["-t", str(length),
             "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart", out]
@@ -295,10 +263,24 @@ def cut_from_file(path, start, length, out):
            "-ss", str(start), "-i", path,
            "-t", str(length),
            "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+           "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
            "-pix_fmt", "yuv420p",
            "-c:a", "aac", "-b:a", "128k",
            "-movflags", "+faststart", out]
+    run(cmd)
+
+
+def capture_live_edge(url, ck, seconds=120):
+    """Fallback for live streams without DVR: grab a short live-edge capture."""
+    urls = ytdlp_check_output(
+        ["-g", "-f", "b[height<=720]/bv*[height<=720]+ba/b", url], ck
+    ).strip().splitlines()
+    vurl = urls[0]
+    aurl = urls[1] if len(urls) > 1 else urls[0]
+    cmd = ["ffmpeg", "-y", "-v", "error", "-rw_timeout", "15000000", "-t", str(seconds), "-i", vurl]
+    if aurl != vurl:
+        cmd += ["-rw_timeout", "15000000", "-t", str(seconds), "-i", aurl]
+    cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", "live.mp4"]
     run(cmd)
 
 
@@ -320,14 +302,13 @@ def main():
     if not YOUTUBE_RE.match(args.url):
         fail(outdir, "Not a YouTube link: " + args.url[:120])
 
-    # Cookies (if the file exists) make YouTube treat the request as a
-    # signed-in user instead of anonymous datacenter traffic.
     ck = cookies_args(args.cookies)
 
     try:
         info = json.loads(ytdlp_check_output(
-            ["-j", "--skip-download", "--no-playlist",
-             "--no-warnings", args.url], ck))
+            ["-j", "--skip-download",
+             "-f", "bv*[height<=1080]+ba/b[height<=1080]/b",
+             args.url], ck))
     except subprocess.CalledProcessError:
         fail(outdir, "Could not read this YouTube link (yt-dlp failed — the video "
                      "may be private, removed, or YouTube is blocking downloads "
@@ -339,30 +320,35 @@ def main():
     audio_path = None
 
     if is_live:
-        # A live stream has no end, so take what is available so far,
-        # capped at the first 2 hours from the stream start.
-        live_note = ("Live stream: only the first 2 hours from the stream "
-                     "start were used.")
-        log("Live stream detected — downloading the first 2 hours from the start")
+        # Cap live-stream downloads to 10 minutes (instead of 2 hours)
+        # with concurrent fragments so live links finish quickly.
+        log("Live stream detected — capturing up to 10 minutes for fast clipping")
         try:
             ytdlp_run(["--live-from-start",
-                       "--download-sections", "*00:00:00-02:00:00",
-                       "-f", "bv*[height<=720]+ba/b[height<=720]",
+                       "--download-sections", "*00:00:00-00:10:00",
+                       "--concurrent-fragments", "8",
+                       "-f", "bv*[height<=720]+ba/b[height<=720]/b",
                        "--merge-output-format", "mp4",
-                       "--no-playlist", "-o", "live.mp4", args.url], ck)
+                       "-o", "live.mp4", args.url], ck)
+            live_note = "Live stream: first 10 minutes from stream start were used."
         except subprocess.CalledProcessError:
-            fail(outdir, "Could not download the live stream (YouTube may be "
-                         "blocking downloads right now). Try again later, or "
-                         "use the video file instead.")
+            log("DVR live-from-start failed — falling back to 2-minute live-edge capture")
+            if os.path.exists("live.mp4"):
+                os.remove("live.mp4")
+            try:
+                capture_live_edge(args.url, ck, seconds=120)
+                live_note = "Live stream: 2-minute live capture was used."
+            except Exception:
+                fail(outdir, "Could not download the live stream (YouTube may be "
+                             "blocking downloads right now). Try again later, or "
+                             "use the video file instead.")
         local_video = "live.mp4"
         audio_path = "live.mp4"
     else:
         log("Downloading audio only for analysis")
-        # 48 kbps is plenty: the analysis only needs per-second
-        # loudness, not listening quality, and the smaller file
-        # downloads roughly twice as fast as 96 kbps.
         try:
-            ytdlp_run(["-f", "ba[abr<=48]/ba", "--no-playlist",
+            ytdlp_run(["-f", "ba[abr<=48]/ba",
+                       "--concurrent-fragments", "4",
                        "-o", "audio.%(ext)s", args.url], ck)
         except subprocess.CalledProcessError:
             fail(outdir, "Could not download this video's audio (yt-dlp failed — "
@@ -391,32 +377,41 @@ def main():
     moments = []
     clips_meta = []
     if is_live:
-        for i, (s, e) in enumerate(windows, 1):
-            out = os.path.join(outdir, "clip-%d.mp4" % i)
-            cut_from_file(local_video, s, clip_len, out)
-            mid = min(dur - 1, s + clip_len // 2)
-            moments.append({"start": s, "end": e,
-                            "energy": round(energy[mid] / gmax, 3)})
-            clips_meta.append({"file": "clip-%d.mp4" % i, "start": s, "end": e})
+        with ThreadPoolExecutor(max_workers=min(3, len(windows))) as pool:
+            futs = [
+                pool.submit(cut_from_file, local_video, s, clip_len,
+                            os.path.join(outdir, "clip-%d.mp4" % i))
+                for i, (s, e) in enumerate(windows, 1)
+            ]
+            for f in futs:
+                f.result()
     else:
-        try:
-            urls = ytdlp_check_output(
-                ["-g",
-                 "-f", "bv*[height<=1080]+ba/b[height<=1080]",
-                 "--no-playlist", args.url], ck).strip().splitlines()
-        except subprocess.CalledProcessError:
-            fail(outdir, "Could not get the video stream links (yt-dlp failed — "
-                         "YouTube may be blocking downloads right now). Try "
-                         "again later, or use the video file instead.")
-        vurl = urls[0]
-        aurl = urls[1] if len(urls) > 1 else urls[0]
-        for i, (s, e) in enumerate(windows, 1):
-            out = os.path.join(outdir, "clip-%d.mp4" % i)
-            cut_from_urls(vurl, aurl, s, clip_len, out)
-            mid = min(dur - 1, s + clip_len // 2)
-            moments.append({"start": s, "end": e,
-                            "energy": round(energy[mid] / gmax, 3)})
-            clips_meta.append({"file": "clip-%d.mp4" % i, "start": s, "end": e})
+        vurl, aurl = extract_stream_urls(info)
+        if not vurl:
+            try:
+                urls = ytdlp_check_output(
+                    ["-g", "-f", "bv*[height<=1080]+ba/b[height<=1080]",
+                     args.url], ck).strip().splitlines()
+            except subprocess.CalledProcessError:
+                fail(outdir, "Could not get the video stream links (yt-dlp failed — "
+                             "YouTube may be blocking downloads right now). Try "
+                             "again later, or use the video file instead.")
+            vurl = urls[0]
+            aurl = urls[1] if len(urls) > 1 else urls[0]
+        with ThreadPoolExecutor(max_workers=min(3, len(windows))) as pool:
+            futs = [
+                pool.submit(cut_from_urls, vurl, aurl, s, clip_len,
+                            os.path.join(outdir, "clip-%d.mp4" % i))
+                for i, (s, e) in enumerate(windows, 1)
+            ]
+            for f in futs:
+                f.result()
+
+    for i, (s, e) in enumerate(windows, 1):
+        mid = min(dur - 1, s + clip_len // 2)
+        moments.append({"start": s, "end": e,
+                        "energy": round(energy[mid] / gmax, 3)})
+        clips_meta.append({"file": "clip-%d.mp4" % i, "start": s, "end": e})
 
     job = {"job_id": args.job_id, "status": "done", "url": args.url,
            "title": title, "duration": dur, "is_live": is_live,
